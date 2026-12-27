@@ -7,7 +7,7 @@ var manifest_default = {
   js: "dist/index.js",
   css: "dist/index.css",
   author: "AcSus",
-  version: "0.0.11",
+  version: "0.0.12",
   auto_update: false
 };
 
@@ -1080,6 +1080,9 @@ var FIELDS = {
   reasoning: ["reasoning"]
 };
 var DRAWERS = Object.keys(FIELDS);
+var COMMA = Buffer.from(",");
+var END_ARRAY = Buffer.from("]");
+var EMPTY = Buffer.alloc(0);
 var unsafe = (error) => error instanceof BadChatPath;
 function hasSettingsDirectories(dirs) {
   if (!dirs || typeof dirs !== "object") return false;
@@ -1103,11 +1106,12 @@ function partition(maxBytes) {
     },
     store(key, signature2, json) {
       remove(key);
-      const bytes = Buffer.byteLength(key) + Buffer.byteLength(signature2) + Buffer.byteLength(json);
-      if (bytes > maxBytes) return;
+      const bytes = Buffer.byteLength(key) + Buffer.byteLength(signature2) + json.length;
+      if (bytes > maxBytes) return json;
       while (entries.size >= 2e3 || used + bytes > maxBytes) remove(entries.keys().next().value);
       entries.set(key, { signature: signature2, json, bytes });
       used += bytes;
+      return json;
     }
   };
 }
@@ -1154,11 +1158,7 @@ async function settings(root, cache) {
   try {
     const entry = await inspect(root, "settings.json");
     if (!entry) throw new SettingsReadError();
-    const hit = cache.lookup(entry.file, entry.signature);
-    if (hit !== void 0) return hit;
-    const json = JSON.stringify(await read(entry));
-    cache.store(entry.file, entry.signature, json);
-    return json;
+    return cache.lookup(entry.file, entry.signature) ?? cache.store(entry.file, entry.signature, Buffer.from(JSON.stringify(await read(entry)), "utf8"));
   } catch (error) {
     if (unsafe(error) || error instanceof ConcurrentMutationError) throw error;
     throw new SettingsReadError();
@@ -1172,19 +1172,35 @@ async function fragment(cache, entry, preset) {
   try {
     raw = await read(entry);
   } catch (error) {
-    if (isMissing(error)) return "";
+    if (isMissing(error)) return EMPTY;
     throw error;
   }
   let json;
   try {
     const value = JSON.parse(raw);
-    json = JSON.stringify(preset ? raw : value);
+    json = Buffer.from(JSON.stringify(preset ? raw : value), "utf8");
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    json = "";
+    json = EMPTY;
   }
-  cache.store(key, entry.signature, json);
-  return json;
+  return cache.store(key, entry.signature, json);
+}
+function configTail(cache, config) {
+  const version = Object.entries(config).map(([key, value]) => `${key}:${typeof value === "object" ? Object.entries(value).join(";") : value}`).join("|");
+  return cache.lookup("flags", version) ?? cache.store("flags", version, Buffer.from(`,${JSON.stringify(config).slice(1)}`));
+}
+function encodedName(cache, name) {
+  const key = `name:${name}`;
+  return cache.lookup(key, "") ?? cache.store(key, "", Buffer.from(JSON.stringify(name)));
+}
+function appendArray(chunks, field, values) {
+  const start = chunks.push(Buffer.from(`,"${field}":[`));
+  for (const value of values) {
+    if (!value.length) continue;
+    if (chunks.length > start) chunks.push(COMMA);
+    chunks.push(value);
+  }
+  chunks.push(END_ARRAY);
 }
 async function drawer(cache, root, dirs, key) {
   const [field, namesField] = FIELDS[key];
@@ -1199,23 +1215,18 @@ async function drawer(cache, root, dirs, key) {
   if (world || namesField) names.sort((a, b) => a.localeCompare(b));
   else names.sort();
   const files = await mapBounded(names, (name) => inspect(directory, name, true), unsafe);
-  const version = JSON.stringify(files.map((entry) => [entry.name, entry.signature]));
-  const id = `${key}:${directory}`;
-  const hit = cache.lookup(id, version);
-  if (hit !== void 0) return hit;
-  let json;
+  const chunks = [];
   if (world) {
-    json = `"${field}":${JSON.stringify(files.map((entry) => path6.parse(entry.name).name))}`;
+    appendArray(chunks, field, files.map((entry) => encodedName(cache, path6.parse(entry.name).name)));
   } else {
     const values = await mapBounded(files, (entry) => fragment(cache, entry, !!namesField), unsafe);
-    json = `"${field}":[${values.filter(Boolean).join(",")}]`;
+    appendArray(chunks, field, values);
     if (namesField) {
-      const presets = files.filter((_, i) => values[i]).map((entry) => entry.name.replace(/\.[^/.]+$/, ""));
-      json += `,"${namesField}":${JSON.stringify(presets)}`;
+      const presets = files.filter((_, i) => values[i].length);
+      appendArray(chunks, namesField, presets.map((entry) => encodedName(cache, entry.name.replace(/\.[^/.]+$/, ""))));
     }
   }
-  if (files.length <= 2e3) cache.store(id, version, json);
-  return json;
+  return chunks;
 }
 function createSettingsGetIndex(options = {}) {
   const users = /* @__PURE__ */ new Map();
@@ -1227,26 +1238,28 @@ function createSettingsGetIndex(options = {}) {
       return void 0;
     }
   }
+  async function getBuffer(handle, dirs, body) {
+    if (body !== void 0 && (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length || ![Object.prototype, null].includes(Object.getPrototypeOf(body)))) {
+      throw new UnsupportedSettingsQuery();
+    }
+    if (!isNonEmptyString(handle) || !hasSettingsDirectories(dirs)) throw new SettingsUnavailable();
+    const config = await flags(dirs);
+    if (!config) throw new SettingsUnavailable();
+    const root = await sharedDiskLimiter(() => realpath4(dirs.root));
+    const id = `${handle.length}:${handle}${root}`;
+    const cache = users.get(id) ?? partition(options.maxBytes ?? 36 * 1024 ** 2);
+    users.delete(id);
+    users.set(id, cache);
+    if (users.size > 8) users.delete(users.keys().next().value);
+    const raw = await settings(root, cache);
+    const drawers = await mapBounded(DRAWERS, (key) => drawer(cache, root, dirs, key), unsafe);
+    return Buffer.concat([Buffer.from('{"settings":'), raw, ...drawers.flat(), configTail(cache, config)]);
+  }
   return {
     clear: () => users.clear(),
     available: async (dirs) => !!await flags(dirs),
-    async get(handle, dirs, body) {
-      if (body !== void 0 && (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length || ![Object.prototype, null].includes(Object.getPrototypeOf(body)))) {
-        throw new UnsupportedSettingsQuery();
-      }
-      if (!isNonEmptyString(handle) || !hasSettingsDirectories(dirs)) throw new SettingsUnavailable();
-      const config = await flags(dirs);
-      if (!config) throw new SettingsUnavailable();
-      const root = await sharedDiskLimiter(() => realpath4(dirs.root));
-      const id = JSON.stringify([handle, root]);
-      const cache = users.get(id) ?? partition(options.maxBytes ?? 64 * 1024 ** 2);
-      users.delete(id);
-      users.set(id, cache);
-      if (users.size > 8) users.delete(users.keys().next().value);
-      const raw = await settings(root, cache);
-      const drawers = await mapBounded(DRAWERS, (key) => drawer(cache, root, dirs, key), unsafe);
-      return `{"settings":${raw},${drawers.join(",")},${JSON.stringify(config).slice(1)}`;
-    }
+    getBuffer,
+    get: (handle, dirs, body) => getBuffer(handle, dirs, body).then((buf) => buf.toString("utf8"))
   };
 }
 
@@ -1285,9 +1298,9 @@ function init(router) {
   router.post("/settings/get", async (request, response) => {
     setHeaders(response);
     try {
-      const json = await settingsIndex.get(request.user?.profile?.handle, request.user?.directories, request.body);
+      const payload = await settingsIndex.getBuffer(request.user?.profile?.handle, request.user?.directories, request.body);
       response.set("Content-Type", "application/json; charset=utf-8");
-      response.status(200).send(json);
+      response.status(200).send(payload);
     } catch (error) {
       if (error instanceof BadChatPath) response.status(400).send("Bad Request");
       else if (error instanceof UnsupportedSettingsQuery) response.status(422).json({ error: "UNSUPPORTED_SETTINGS_QUERY" });
