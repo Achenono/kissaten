@@ -7,7 +7,7 @@ var manifest_default = {
   js: "dist/index.js",
   css: "dist/index.css",
   author: "AcSus",
-  version: "0.0.12",
+  version: "0.0.13",
   auto_update: false
 };
 
@@ -565,6 +565,7 @@ async function locateChats(dirs, avatar, groupId, all, slot) {
 // src/server/chat-search-cache.ts
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
+var DEFAULT_HEAVY_CACHE_IDLE_MS = 3 * 60 * 1e3;
 var MAX_SEARCH_CACHE_BYTES = 32 * 1024 * 1024;
 var MAX_SINGLE_SEARCH_ENTRY_BYTES = 8 * 1024 * 1024;
 var MAX_RECENT_CACHE_BYTES = 16 * 1024 * 1024;
@@ -871,7 +872,52 @@ function createChatSummaryIndex(withDiskSlot = sharedDiskLimiter, options = {}) 
   const searchCache = createSearchCache(options);
   const recentCache = createRecentCache(options);
   const inFlight = /* @__PURE__ */ new Map();
+  const { idleTtlMs = DEFAULT_HEAVY_CACHE_IDLE_MS } = options;
+  const shouldEvictOnIdle = Number.isFinite(idleTtlMs) && idleTtlMs > 0;
+  let activeChatOps = 0;
+  let activeFragmentSearches = 0;
+  let recentIdleTimer;
+  let searchIdleTimer;
   let generation = 0;
+  function cancelIdleTimers(fragmentSearch) {
+    if (recentIdleTimer !== void 0) {
+      clearTimeout(recentIdleTimer);
+      recentIdleTimer = void 0;
+    }
+    if (fragmentSearch && searchIdleTimer !== void 0) {
+      clearTimeout(searchIdleTimer);
+      searchIdleTimer = void 0;
+    }
+  }
+  async function runChatOp(fragmentSearch, operation) {
+    activeChatOps++;
+    if (fragmentSearch) activeFragmentSearches++;
+    cancelIdleTimers(fragmentSearch);
+    try {
+      return await operation();
+    } finally {
+      activeChatOps--;
+      if (fragmentSearch) {
+        activeFragmentSearches--;
+        if (activeFragmentSearches === 0 && searchCache.bytes > 0 && shouldEvictOnIdle) {
+          if (searchIdleTimer !== void 0) clearTimeout(searchIdleTimer);
+          searchIdleTimer = setTimeout(() => {
+            searchIdleTimer = void 0;
+            if (activeFragmentSearches === 0) searchCache.clear();
+          }, idleTtlMs);
+          searchIdleTimer.unref?.();
+        }
+      }
+      if (activeChatOps === 0 && recentCache.bytes > 0 && shouldEvictOnIdle) {
+        if (recentIdleTimer !== void 0) clearTimeout(recentIdleTimer);
+        recentIdleTimer = setTimeout(() => {
+          recentIdleTimer = void 0;
+          if (activeChatOps === 0 && inFlight.size === 0) recentCache.clear();
+        }, idleTtlMs);
+        recentIdleTimer.unref?.();
+      }
+    }
+  }
   function remember(key, signature2, detail) {
     const { summary, hasTail } = detail;
     recentCache.put(key, signature2, detail);
@@ -956,54 +1002,59 @@ function createChatSummaryIndex(withDiskSlot = sharedDiskLimiter, options = {}) 
       return recentCache.bytes;
     },
     clear() {
+      cancelIdleTimers(true);
       generation++;
       summaryCache.clear();
       searchCache.clear();
       recentCache.clear();
       inFlight.clear();
     },
-    async recent(handle, dirs, body) {
-      const { max, isPinned, withMetadata } = parseRecentRequest(body);
-      if (!isNonEmptyString(handle) || !hasChatDirectories(dirs)) throw new TypeError("Recent chats require an authenticated host user");
-      const request = { generation, query: "", fragments: void 0, recent: true };
-      const files = await listAllChatFiles(dirs, withDiskSlot);
-      const pins = new Set(files.filter(isPinned));
-      files.sort((a, b) => Number(pins.has(b)) - Number(pins.has(a)) || b.mtime - a.mtime);
-      return residentFirst(
-        files.slice(0, max),
-        (file) => recentCache.has(cacheKey(handle, file, file.file)),
-        (file) => withDiskSlot(async () => {
-          try {
-            return projectRecent(file, await lookup(handle, file, request), withMetadata);
-          } catch (error) {
-            if (isEscape2(error)) throw error;
-            return void 0;
-          }
-        })
-      );
+    recent(handle, dirs, body) {
+      return runChatOp(false, async () => {
+        const { max, isPinned, withMetadata } = parseRecentRequest(body);
+        if (!isNonEmptyString(handle) || !hasChatDirectories(dirs)) throw new TypeError("Recent chats require an authenticated host user");
+        const request = { generation, query: "", fragments: void 0, recent: true };
+        const files = await listAllChatFiles(dirs, withDiskSlot);
+        const pins = new Set(files.filter(isPinned));
+        files.sort((a, b) => Number(pins.has(b)) - Number(pins.has(a)) || b.mtime - a.mtime);
+        return residentFirst(
+          files.slice(0, max),
+          (file) => recentCache.has(cacheKey(handle, file, file.file)),
+          (file) => withDiskSlot(async () => {
+            try {
+              return projectRecent(file, await lookup(handle, file, request), withMetadata);
+            } catch (error) {
+              if (isEscape2(error)) throw error;
+              return void 0;
+            }
+          })
+        );
+      });
     },
     async search(handle, dirs, body) {
       const request = { ...parseRequest(body), generation };
-      if (!isNonEmptyString(handle) || !hasChatDirectories(dirs)) throw new TypeError("Chat search requires an authenticated host user");
       const { avatar, groupId, all, limit, fragments } = request;
-      const files = await locateChats(dirs, avatar, groupId, all, withDiskSlot);
-      const read2 = (file) => withDiskSlot(async () => {
-        try {
-          return project(file, await lookup(handle, file, request), fragments);
-        } catch (error) {
-          if (isMissing(error)) return void 0;
-          throw error;
+      return runChatOp(Boolean(fragments), async () => {
+        if (!isNonEmptyString(handle) || !hasChatDirectories(dirs)) throw new TypeError("Chat search requires an authenticated host user");
+        const files = await locateChats(dirs, avatar, groupId, all, withDiskSlot);
+        const read2 = (file) => withDiskSlot(async () => {
+          try {
+            return project(file, await lookup(handle, file, request), fragments);
+          } catch (error) {
+            if (isMissing(error)) return void 0;
+            throw error;
+          }
+        });
+        if (fragments && limit >= files.length && searchCache.size) {
+          return residentFirst(files, (file) => searchCache.has(cacheKey(handle, file, file.file)), read2);
         }
+        if (limit >= files.length) return mapBounded(files, read2, isEscape2);
+        const rows = [];
+        for (let i = 0; i < files.length && rows.length < limit; i += MAX_SCAN_CONCURRENCY) {
+          rows.push(...await mapBounded(files.slice(i, i + MAX_SCAN_CONCURRENCY), read2, isEscape2));
+        }
+        return rows.slice(0, Math.ceil(limit));
       });
-      if (fragments && limit >= files.length && searchCache.size) {
-        return residentFirst(files, (file) => searchCache.has(cacheKey(handle, file, file.file)), read2);
-      }
-      if (limit >= files.length) return mapBounded(files, read2, isEscape2);
-      const rows = [];
-      for (let i = 0; i < files.length && rows.length < limit; i += MAX_SCAN_CONCURRENCY) {
-        rows.push(...await mapBounded(files.slice(i, i + MAX_SCAN_CONCURRENCY), read2, isEscape2));
-      }
-      return rows.slice(0, Math.ceil(limit));
     }
   };
 }
@@ -1057,6 +1108,7 @@ var serverSettingsFlags = /* @__PURE__ */ (() => {
 })();
 
 // src/server/settings-get-index.ts
+var DEFAULT_SETTINGS_CACHE_IDLE_MS = 3 * 60 * 1e3;
 var UnsupportedSettingsQuery = class extends Error {
 };
 var SettingsUnavailable = class extends Error {
@@ -1097,6 +1149,9 @@ function partition(maxBytes) {
     entries.delete(key);
   }
   return {
+    get bytes() {
+      return used;
+    },
     lookup(key, signature2) {
       const hit = entries.get(key);
       if (hit?.signature !== signature2) return void 0;
@@ -1230,6 +1285,23 @@ async function drawer(cache, root, dirs, key) {
 }
 function createSettingsGetIndex(options = {}) {
   const users = /* @__PURE__ */ new Map();
+  const { idleTtlMs = DEFAULT_SETTINGS_CACHE_IDLE_MS } = options;
+  const shouldEvictOnIdle = Number.isFinite(idleTtlMs) && idleTtlMs > 0;
+  let activeRequests = 0;
+  let idleTimer;
+  let generation = 0;
+  function cancelIdleTimer() {
+    if (idleTimer !== void 0) clearTimeout(idleTimer);
+    idleTimer = void 0;
+  }
+  function userCache(id, started) {
+    if (started !== generation) return partition(0);
+    const cache = users.get(id) ?? partition(options.maxBytes ?? 36 * 1024 ** 2);
+    users.delete(id);
+    users.set(id, cache);
+    if (users.size > 8) users.delete(users.keys().next().value);
+    return cache;
+  }
   async function flags(dirs) {
     if (!hasSettingsDirectories(dirs)) return void 0;
     try {
@@ -1238,7 +1310,8 @@ function createSettingsGetIndex(options = {}) {
       return void 0;
     }
   }
-  async function getBuffer(handle, dirs, body) {
+  async function buildBuffer(handle, dirs, body) {
+    const started = generation;
     if (body !== void 0 && (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length || ![Object.prototype, null].includes(Object.getPrototypeOf(body)))) {
       throw new UnsupportedSettingsQuery();
     }
@@ -1246,17 +1319,39 @@ function createSettingsGetIndex(options = {}) {
     const config = await flags(dirs);
     if (!config) throw new SettingsUnavailable();
     const root = await sharedDiskLimiter(() => realpath4(dirs.root));
-    const id = `${handle.length}:${handle}${root}`;
-    const cache = users.get(id) ?? partition(options.maxBytes ?? 36 * 1024 ** 2);
-    users.delete(id);
-    users.set(id, cache);
-    if (users.size > 8) users.delete(users.keys().next().value);
+    const cache = userCache(`${handle.length}:${handle}${root}`, started);
     const raw = await settings(root, cache);
     const drawers = await mapBounded(DRAWERS, (key) => drawer(cache, root, dirs, key), unsafe);
     return Buffer.concat([Buffer.from('{"settings":'), raw, ...drawers.flat(), configTail(cache, config)]);
   }
+  async function getBuffer(handle, dirs, body) {
+    activeRequests++;
+    cancelIdleTimer();
+    try {
+      return await buildBuffer(handle, dirs, body);
+    } finally {
+      activeRequests--;
+      if (activeRequests === 0 && users.size > 0 && shouldEvictOnIdle) {
+        cancelIdleTimer();
+        idleTimer = setTimeout(() => {
+          idleTimer = void 0;
+          if (activeRequests === 0) users.clear();
+        }, idleTtlMs);
+        idleTimer.unref?.();
+      }
+    }
+  }
   return {
-    clear: () => users.clear(),
+    get cachedBytes() {
+      let total = 0;
+      for (const cache of users.values()) total += cache.bytes;
+      return total;
+    },
+    clear() {
+      cancelIdleTimer();
+      generation++;
+      users.clear();
+    },
     available: async (dirs) => !!await flags(dirs),
     getBuffer,
     get: (handle, dirs, body) => getBuffer(handle, dirs, body).then((buf) => buf.toString("utf8"))
