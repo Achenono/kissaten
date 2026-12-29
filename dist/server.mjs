@@ -7,7 +7,7 @@ var manifest_default = {
   js: "dist/index.js",
   css: "dist/index.css",
   author: "AcSus",
-  version: "0.0.13",
+  version: "0.0.14",
   auto_update: false
 };
 
